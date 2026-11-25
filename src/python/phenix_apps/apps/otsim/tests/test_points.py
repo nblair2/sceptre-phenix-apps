@@ -181,7 +181,19 @@ def scenario(hosts, metadata=None):
     return Outstations(app, topology.get)
 
 
-CAP_VARS = ["voltage", "current", "freq", "power", "setpt"]
+CAP_VARS = [
+    "voltage",
+    "current",
+    "freq",
+    "power",
+    "setpt",
+    "controls",
+    "auto",
+    "on_setting",
+    "off_setting",
+    "status",
+    "reactive_power",
+]
 BRK_VARS = ["voltage", "current", "freq", "power", "status", "controls"]
 
 
@@ -205,6 +217,12 @@ def test_fd_server_points_follow_infrastructure_order():
         ("ai", 2, "cap1", "freq"),
         ("ai", 3, "cap1", "power"),
         ("ao", 0, "cap1", "setpt"),
+        ("bo", 0, "cap1", "controls"),
+        ("bo", 1, "cap1", "auto"),
+        ("ao", 1, "cap1", "on_setting"),
+        ("ao", 2, "cap1", "off_setting"),
+        ("bi", 0, "cap1", "status"),
+        ("ai", 4, "cap1", "reactive_power"),
     ]
     assert points[0] == OutstationPoint(
         kind="ai",
@@ -248,13 +266,18 @@ def test_fep_concatenates_upstreams_in_order_with_fresh_counters():
     points = rtus.points("rtu")
     assert [(p.kind, p.index, p.device) for p in points if p.kind == "ai"] == [
         ("ai", i, "671692") for i in range(4)
-    ] + [("ai", i, "cap1") for i in range(4, 8)]
+    ] + [("ai", i, "cap1") for i in range(4, 9)]
     assert [
         (p.kind, p.index, p.variable) for p in points if p.kind in ("bi", "bo", "ao")
     ] == [
         ("bi", 0, "status"),
         ("bo", 0, "controls"),
         ("ao", 0, "setpt"),
+        ("bo", 1, "controls"),
+        ("bo", 2, "auto"),
+        ("ao", 1, "on_setting"),
+        ("ao", 2, "off_setting"),
+        ("bi", 1, "status"),
     ]
     # the upstream IEDs are outstations too and number from zero themselves
     assert summary(rtus.points("cap-ied"))[0] == ("ai", 0, "cap1", "voltage")
@@ -272,7 +295,7 @@ def test_fep_legacy_connected_rtus_and_fep_chains():
         ]
     )
     assert summary(rtus.points("top")) == summary(rtus.points("mid"))
-    assert len(rtus.points("top")) == 5
+    assert len(rtus.points("top")) == len(CAP_VARS)
 
 
 def test_fep_serves_modbus_registers_grouped_after_dnp3():
@@ -292,7 +315,7 @@ def test_fep_serves_modbus_registers_grouped_after_dnp3():
     points = rtus.points("rtu")
     assert [(p.protocol, p.device) for p in points if p.kind == "ai"] == [
         ("modbus", "load1")
-    ] * 4 + [("dnp3", "cap1")] * 4
+    ] * 4 + [("dnp3", "cap1")] * 5
 
 
 def test_duplicate_points_keep_their_real_addresses():
@@ -306,7 +329,7 @@ def test_duplicate_points_keep_their_real_addresses():
         ]
     )
     points = [p for p in rtus.points("rtu") if p.variable == "setpt"]
-    assert [(p.kind, p.index) for p in points] == [("ao", 0), ("ao", 1)]
+    assert [(p.kind, p.index) for p in points] == [("ao", 0), ("ao", 3)]
 
 
 def test_custom_infrastructure_mapping_and_per_host_infrastructure():

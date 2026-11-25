@@ -113,7 +113,7 @@ def test_explicit_interface_and_port_override_otsim(otsim):
 def test_fep_points_are_the_upstream_registers(otsim):
     (device,) = otsim._resolve_devices([RtuDeviceConfig(hostname="rtu-1")])
     assert (device["ip"], device["port"]) == ("10.0.0.2", 20000)
-    assert [p.device for p in device["points"]] == ["cap1"] * 5 + ["671692"] * 6
+    assert [p.device for p in device["points"]] == ["cap1"] * 11 + ["671692"] * 6
 
 
 def test_unknown_rtu_falls_back_to_discovery(otsim, mocker):
@@ -188,9 +188,9 @@ def test_device_tag_folder_names_points_after_otsim():
     assert setpt["opcItemPath"] == "ns=1;s=[rtu-1]AnalogOutput0"
     assert "readOnly" not in setpt
     assert tags["671692/status"]["dataType"] == "Boolean"
-    assert tags["671692/status"]["opcItemPath"] == "ns=1;s=[rtu-1]BinaryInput0"
-    assert tags["671692/controls"]["opcItemPath"] == "ns=1;s=[rtu-1]BinaryOutput0"
-    assert tags["671692/voltage"]["opcItemPath"] == "ns=1;s=[rtu-1]AnalogInput4"
+    assert tags["671692/status"]["opcItemPath"] == "ns=1;s=[rtu-1]BinaryInput1"
+    assert tags["671692/controls"]["opcItemPath"] == "ns=1;s=[rtu-1]BinaryOutput2"
+    assert tags["671692/voltage"]["opcItemPath"] == "ns=1;s=[rtu-1]AnalogInput5"
 
 
 def test_device_tag_folder_adds_history():

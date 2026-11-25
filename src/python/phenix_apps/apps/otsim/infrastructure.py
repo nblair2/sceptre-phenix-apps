@@ -25,6 +25,12 @@ DEFAULT_INFRASTRUCTURES = {
             "freq": {"type": "analog-read", "modbus": {"scaling": 2}},
             "power": {"type": "analog-read", "modbus": {"scaling": 2}},
             "setpt": {"type": "analog-read-write", "modbus": {"scaling": 2}},
+            "controls": {"type": "binary-read-write"},
+            "auto": {"type": "binary-read-write"},
+            "on_setting": {"type": "analog-read-write", "modbus": {"scaling": 2}},
+            "off_setting": {"type": "analog-read-write", "modbus": {"scaling": 2}},
+            "status": {"type": "binary-read"},
+            "reactive_power": {"type": "analog-read", "modbus": {"scaling": 2}},
         },
         "regulator": {
             "voltage": {"type": "analog-read", "modbus": {"scaling": 2}},
