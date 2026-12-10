@@ -21,7 +21,6 @@ import (
 	"phenix/store"
 	"phenix/types"
 	ifaces "phenix/types/interfaces"
-	putil "phenix/util"
 	"phenix/util/mm"
 )
 
@@ -41,7 +40,7 @@ func main() {
 
 	if len(os.Args) != expectedArgs {
 		log.Error("incorrect amount of args provided")
-		return
+		os.Exit(1)
 	}
 
 	var (
@@ -55,7 +54,11 @@ func main() {
 		return
 	}
 
-	processExperiment(log, stage, dryrun)
+	err := processExperiment(log, stage, dryrun)
+	if err != nil {
+		log.Error("failed to execute "+stage+" stage", "err", err)
+		os.Exit(1)
+	}
 }
 
 func printVersion(log *slog.Logger) {
@@ -82,70 +85,51 @@ func printVersion(log *slog.Logger) {
 	fmt.Fprintf(os.Stdout, "%s - %s (%s)\n", version.Version, rev, ts)
 }
 
-func processExperiment(log *slog.Logger, stage string, dryrun bool) {
+func processExperiment(log *slog.Logger, stage string, dryrun bool) error {
 	body, err := io.ReadAll(os.Stdin)
 	if err != nil {
-		log.Error("unable to read JSON from STDIN")
-		return
+		return fmt.Errorf("reading experiment from STDIN: %w", err)
 	}
 
 	exp, err := util.DecodeExperiment(body)
 	if err != nil {
-		log.Error("decoding experiment", "err", err)
-		return
+		return fmt.Errorf("decoding experiment: %w", err)
 	}
 
-	endpoint := os.Getenv("PHENIX_STORE_ENDPOINT")
-
-	err = store.Init(store.Endpoint(endpoint))
+	handled, err := runStage(log, stage, exp, dryrun)
 	if err != nil {
-		log.Error("initializing store", "err", err)
+		return err
 	}
 
-	if !runStage(log, stage, exp, dryrun, body) {
-		return
+	// An unhandled stage hands the experiment back unchanged.
+	if handled {
+		body, err = json.Marshal(exp)
+		if err != nil {
+			return fmt.Errorf("converting experiment to JSON: %w", err)
+		}
 	}
 
-	body, err = json.Marshal(exp)
+	_, err = os.Stdout.Write(body)
 	if err != nil {
-		log.Error("unable to convert experiment to JSON")
-		return
+		return fmt.Errorf("writing experiment to STDOUT: %w", err)
 	}
 
-	_, _ = os.Stdout.Write(body)
+	return nil
 }
 
-func runStage(log *slog.Logger, stage string, exp *types.Experiment, dryrun bool, body []byte) bool {
-	var err error
-
+func runStage(log *slog.Logger, stage string, exp *types.Experiment, dryrun bool) (bool, error) {
 	switch stage {
 	case "configure":
-		err = configure(log, exp)
-		if err != nil {
-			log.Error("failed to execute configure stage", "err", err)
-		}
+		return true, configure(log, exp)
 	case "pre-start":
-		err = preStart(log, exp, dryrun)
-		if err != nil {
-			log.Error("failed to execute pre-start stage", "err", err)
-		}
+		return true, preStart(log, exp, dryrun)
 	case "post-start":
-		err = postStart(log, exp, dryrun)
-		if err != nil {
-			log.Error("failed to execute post-start stage", "err", err)
-		}
+		return true, postStart(log, exp, dryrun)
 	case "cleanup":
-		err = cleanup(log, exp, dryrun)
-		if err != nil {
-			log.Error("failed to execute cleanup stage", "err", err)
-		}
+		return true, cleanup(log, exp, dryrun)
 	default:
-		_, _ = os.Stdout.Write(body)
-
-		return false
+		return false, nil
 	}
-
-	return true
 }
 
 func configure(log *slog.Logger, exp *types.Experiment) error {
@@ -156,7 +140,7 @@ func configure(log *slog.Logger, exp *types.Experiment) error {
 		return fmt.Errorf("extracting app metadata: %w", err)
 	}
 
-	nw, err := mirrorNet(log, &amd)
+	nw, err := claimMirrorNet(log, exp.Metadata.Name, amd)
 	if err != nil {
 		return fmt.Errorf("determining mirror network: %w", err)
 	}
@@ -299,7 +283,7 @@ func postStart(log *slog.Logger, exp *types.Experiment, dryrun bool) error {
 	}
 
 	var nw netaddr.IPPrefix
-	nw, err = mirrorNet(log, &amd)
+	nw, err = configuredMirrorNet(exp, amd)
 	if err != nil {
 		return fmt.Errorf("determining mirror network: %w", err)
 	}
@@ -308,7 +292,7 @@ func postStart(log *slog.Logger, exp *types.Experiment, dryrun bool) error {
 
 	status := MirrorAppStatus{
 		TapName: mirrorTapName(amd),
-		Subnet:  nw.Masked().String(),
+		Subnet:  nw.String(),
 		Mirrors: make(map[string]MirrorConfig),
 	}
 
@@ -369,10 +353,9 @@ func createMirrorTaps(
 	// The tap's name is either configured in app metadata or generated as
 	// `<random 8 character string>-mirror`.
 	// The maximum length of the name is dictated by the maximum length of a Linux
-	// interface name, which is 15 characters. Once created, move the tap into a
-	// network namespace on the cluster host so it doesn't interfere with other
-	// experiments on the same cluster hosts that might be using the same mirror
-	// network.
+	// interface name, which is 15 characters. The tap stays in the cluster host's
+	// own network namespace, where OVS routes the tunnels, so experiments sharing
+	// a cluster host need distinct mirror networks.
 	for host := range cluster {
 		log.Info(
 			"creating mirror tap",
@@ -737,6 +720,11 @@ func cleanup(log *slog.Logger, exp *types.Experiment, dryrun bool) error {
 		return fmt.Errorf("extracting app metadata: %w", err)
 	}
 
+	// No status means post-start set nothing up.
+	if _, ok := exp.Status.AppStatus()["mirror"]; !ok {
+		return nil
+	}
+
 	cluster := cluster(exp)
 
 	var status MirrorAppStatus
@@ -843,42 +831,171 @@ func deleteMirrorFromHost(log *slog.Logger, mirror, bridge, host string) error {
 	return errs.ErrorOrNil()
 }
 
-func mirrorNet(log *slog.Logger, md *MirrorAppMetadataV1) (netaddr.IPPrefix, error) {
-	md.Init()
-
-	subnet, err := netaddr.ParseIPPrefix(md.MirrorNet)
+// claimMirrorNet returns the first network, at or after the configured mirror
+// network, that overlaps no mirror network of another experiment. A stopped
+// experiment keeps its network, since the target interfaces are addressed when
+// the experiment is created and not when it starts.
+func claimMirrorNet(log *slog.Logger, name string, md MirrorAppMetadataV1) (netaddr.IPPrefix, error) {
+	start, err := netaddr.ParseIPPrefix(md.MirrorNet)
 	if err != nil {
 		return netaddr.IPPrefix{}, fmt.Errorf("parsing mirror net: %w", err)
 	}
 
-	running, err := runningExperiments(log)
+	claimed, err := claimedMirrorNets(log, name)
 	if err != nil {
-		// Log the error, but don't escalate it. Instead, just assume there's no
-		// other experiments running and let things (potentially) fail
-		// spectacularly.
-		log.Error("getting running experiments", "err", err)
-
-		return subnet, nil
+		return netaddr.IPPrefix{}, err
 	}
 
-	var used []netaddr.IPPrefix
+	return unusedSubnet(start.Masked(), claimed)
+}
 
-	for _, exp := range running {
-		var status MirrorAppStatus
+// claimedMirrorNets returns the mirror networks of every experiment in the
+// store other than the named one.
+func claimedMirrorNets(log *slog.Logger, name string) ([]netaddr.IPPrefix, error) {
+	err := store.Init(store.Endpoint(os.Getenv("PHENIX_STORE_ENDPOINT")))
+	if err != nil {
+		return nil, fmt.Errorf("initializing store: %w", err)
+	}
 
-		// Not every experiment uses the mirror app, so don't worry about errors.
-		pErr := exp.Status.ParseAppStatus("mirror", &status)
-		if pErr == nil {
-			used = append(used, netaddr.MustParseIPPrefix(status.Subnet))
+	configs, err := store.List("Experiment")
+	if err != nil {
+		return nil, fmt.Errorf("getting list of experiment configs from store: %w", err)
+	}
+
+	var claimed []netaddr.IPPrefix
+
+	for _, c := range configs {
+		if c.Metadata.Name == name {
+			continue
+		}
+
+		var exp *types.Experiment
+
+		exp, err = types.DecodeExperimentFromConfig(c)
+		if err != nil {
+			log.Error("decoding experiment from config", "name", c.Metadata.Name, "err", err)
+
+			continue
+		}
+
+		claimed = append(claimed, mirrorNets(exp)...)
+	}
+
+	return claimed, nil
+}
+
+// mirrorNets returns the mirror networks an experiment holds: the one its
+// target interfaces are addressed in and, once started, the one its taps use.
+func mirrorNets(exp *types.Experiment) []netaddr.IPPrefix {
+	nets := targetNets(exp)
+
+	if exp.Status == nil {
+		return nets
+	}
+
+	var status MirrorAppStatus
+
+	err := exp.Status.ParseAppStatus("mirror", &status)
+	if err != nil {
+		return nets
+	}
+
+	nw, err := netaddr.ParseIPPrefix(status.Subnet)
+	if err == nil {
+		nets = append(nets, nw.Masked())
+	}
+
+	return nets
+}
+
+// targetNets returns the distinct networks the configure stage addressed the
+// experiment's target interfaces in.
+func targetNets(exp *types.Experiment) []netaddr.IPPrefix {
+	app := util.ExtractApp(exp.Spec.Scenario(), "mirror")
+	if app == nil {
+		return nil
+	}
+
+	var nets []netaddr.IPPrefix
+
+	for _, host := range app.Hosts() {
+		hmd, err := extractHostMetadata(host.Metadata())
+		if err != nil {
+			continue
+		}
+
+		node := exp.Spec.Topology().FindNodeByName(host.Hostname())
+		if node == nil {
+			continue
+		}
+
+		for _, iface := range node.Network().Interfaces() {
+			if iface.Name() != hmd.Interface {
+				continue
+			}
+
+			var nw netaddr.IPPrefix
+
+			nw, err = netaddr.ParseIPPrefix(fmt.Sprintf("%s/%d", iface.Address(), iface.Mask()))
+			if err == nil && !slices.Contains(nets, nw.Masked()) {
+				nets = append(nets, nw.Masked())
+			}
 		}
 	}
 
-	subnet, err = putil.UnusedSubnet(subnet, used)
-	if err != nil {
-		return netaddr.IPPrefix{}, fmt.Errorf("searching for unused subnet for mirror net: %w", err)
-	}
+	return nets
+}
 
-	return subnet, nil
+// configuredMirrorNet returns the network the configure stage claimed, so the
+// taps land in the network the target interfaces already use.
+func configuredMirrorNet(exp *types.Experiment, md MirrorAppMetadataV1) (netaddr.IPPrefix, error) {
+	nets := targetNets(exp)
+
+	switch len(nets) {
+	case 0:
+		// Nothing is addressed without a target, so use the network as configured.
+		nw, err := netaddr.ParseIPPrefix(md.MirrorNet)
+		if err != nil {
+			return netaddr.IPPrefix{}, fmt.Errorf("parsing mirror net: %w", err)
+		}
+
+		return nw.Masked(), nil
+	case 1:
+		return nets[0], nil
+	default:
+		return netaddr.IPPrefix{}, fmt.Errorf("target interfaces are in different mirror networks: %v", nets)
+	}
+}
+
+// unusedSubnet returns the first network of the size of start, at or after it,
+// that overlaps none of the used networks.
+func unusedSubnet(start netaddr.IPPrefix, used []netaddr.IPPrefix) (netaddr.IPPrefix, error) {
+	subnet := start
+
+	for {
+		i := slices.IndexFunc(used, subnet.Overlaps)
+		if i < 0 {
+			return subnet, nil
+		}
+
+		// Overlapping networks nest, so the next candidate starts past the larger.
+		end := subnet.Range().To()
+		if other := used[i].Range().To(); end.Less(other) {
+			end = other
+		}
+
+		next := end.Next()
+		if next.IsZero() {
+			return netaddr.IPPrefix{}, fmt.Errorf("no unused mirror network of the size of %s after it", start)
+		}
+
+		var err error
+
+		subnet, err = next.Prefix(start.Bits())
+		if err != nil {
+			return netaddr.IPPrefix{}, fmt.Errorf("getting next subnet: %w", err)
+		}
+	}
 }
 
 // Returns a map of cluster hosts, each referencing a slice of names of VMs
@@ -984,29 +1101,4 @@ func vlanTaps(log *slog.Logger, ns string, vms, vlans []string) []string {
 	}
 
 	return taps
-}
-
-func runningExperiments(log *slog.Logger) ([]*types.Experiment, error) {
-	configs, err := store.List("Experiment")
-	if err != nil {
-		return nil, fmt.Errorf("getting list of experiment configs from store: %w", err)
-	}
-
-	var experiments []*types.Experiment
-
-	for _, c := range configs {
-		var exp *types.Experiment
-		exp, err = types.DecodeExperimentFromConfig(c)
-		if err != nil {
-			log.Error("decoding experiment from config", "name", c.Metadata.Name, "err", err)
-
-			continue
-		}
-
-		if exp.Running() {
-			experiments = append(experiments, exp)
-		}
-	}
-
-	return experiments, nil
 }
